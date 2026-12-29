@@ -38,12 +38,23 @@ Rename this file to lodepng.cpp to use it for C++, or to lodepng.c to use it for
 const int32_t _fltused = 0;
 
 // Internal C function implementations
-static inline void* memcpy(void* dst, void* src, size_t size) {
-    gBS->CopyMem(dst, src, size);
+// Microsoft compiler also calls memcpy and memset on its own, so the linker has to find them.
+// It doesn't allow to define them in modules compiled with /GL, hence /GL- in the INF file.
+#if defined(_MSC_VER)
+  #define LODEPNG_CRT_FUNCTION
+  void* memcpy(void* dst, const void* src, size_t size);
+  void* memset(void* dst, int c, size_t n);
+  #pragma function(memcpy, memset)
+#else
+  #define LODEPNG_CRT_FUNCTION static inline
+#endif
+
+LODEPNG_CRT_FUNCTION void* memcpy(void* dst, const void* src, size_t size) {
+    gBS->CopyMem(dst, (void*)src, size);
     return dst;
 }
 
-static inline void* memset(void* dst, int c, size_t n) {
+LODEPNG_CRT_FUNCTION void* memset(void* dst, int c, size_t n) {
   gBS->SetMem(dst, n, (UINT8) c);
   return dst;
 }
