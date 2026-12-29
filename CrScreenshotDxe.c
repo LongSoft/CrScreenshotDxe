@@ -35,6 +35,13 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include "lodepng.h" //PNG encoding library
 #include "AppleEventMin.h" // Mac-specific keyboard input
 
+// Determines the size of status square
+#define STATUS_SQUARE_SIDE 5
+#define STATUS_SQUARE_SIZE (STATUS_SQUARE_SIDE * STATUS_SQUARE_SIDE)
+
+// 0-terminated 8.3 file name
+#define FILE_NAME_LENGTH (8+1+3+1)
+
 STATIC
 EFI_GUID
 mAppleEventProtocolGuid = APPLE_EVENT_PROTOCOL_GUID;
@@ -44,149 +51,254 @@ STATIC
 EFI_EVENT
 mScreenshotEvent = NULL;
 
+STATIC
 EFI_STATUS
-EFIAPI
+OpenWritableFs (
+    IN  EFI_HANDLE        Handle,
+    OUT EFI_FILE_PROTOCOL **WritableFs
+    )
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *SimpleFs = NULL;
+    EFI_FILE_PROTOCOL *Fs = NULL;
+    EFI_FILE_PROTOCOL *File = NULL;
+    
+    // Get protocol pointer for current volume
+    EFI_STATUS Status = gBS->HandleProtocol(Handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **) &SimpleFs);
+    if (EFI_ERROR (Status)) {
+        DEBUG((DEBUG_ERROR, "OpenWritableFs: gBS->HandleProtocol returned %r\n", Status));
+        return Status;
+    }
+    
+    // Open the volume
+    Status = SimpleFs->OpenVolume(SimpleFs, &Fs);
+    if (EFI_ERROR (Status)) {
+        DEBUG((DEBUG_ERROR, "OpenWritableFs: SimpleFs->OpenVolume returned %r\n", Status));
+        return Status;
+    }
+    
+    // Try opening a file for writing
+    Status = Fs->Open(Fs, &File, L"crsdtest.fil", EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+    if (EFI_ERROR (Status)) {
+        DEBUG((DEBUG_ERROR, "OpenWritableFs: Fs->Open returned %r\n", Status));
+        Fs->Close(Fs);
+        return Status;
+    }
+    
+    // Writable FS found
+    File->Delete(File);
+    *WritableFs = Fs;
+    return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
 FindWritableFs (
     OUT EFI_FILE_PROTOCOL **WritableFs
     )
 {
     EFI_HANDLE *HandleBuffer = NULL;
-    UINTN      HandleCount;
+    UINTN      HandleCount = 0;
     UINTN      i;
     
     // Locate all the simple file system devices in the system
     EFI_STATUS Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiSimpleFileSystemProtocolGuid, NULL, &HandleCount, &HandleBuffer);
-    if (!EFI_ERROR (Status)) {
-        EFI_FILE_PROTOCOL *Fs = NULL;
-        // For each located volume
-        for (i = 0; i < HandleCount; i++) {
-            EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *SimpleFs = NULL;
-            EFI_FILE_PROTOCOL *File = NULL;
-            
-            // Get protocol pointer for current volume
-            Status = gBS->HandleProtocol(HandleBuffer[i], &gEfiSimpleFileSystemProtocolGuid, (VOID **) &SimpleFs);
-            if (EFI_ERROR (Status)) {
-                DEBUG((-1, "FindWritableFs: gBS->HandleProtocol[%d] returned %r\n", i, Status));
-                continue;
-            }
-            
-            // Open the volume
-            Status = SimpleFs->OpenVolume(SimpleFs, &Fs);
-            if (EFI_ERROR (Status)) {
-                DEBUG((-1, "FindWritableFs: SimpleFs->OpenVolume[%d] returned %r\n", i, Status));
-                continue;
-            }
-            
-            // Try opening a file for writing
-            Status = Fs->Open(Fs, &File, L"crsdtest.fil", EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-            if (EFI_ERROR (Status)) {
-                DEBUG((-1, "FindWritableFs: Fs->Open[%d] returned %r\n", i, Status));
-                continue;
-            }
-            
-            // Writable FS found
-            Fs->Delete(File);
-            *WritableFs = Fs;
-            Status = EFI_SUCCESS;
-            break;
-        }
+    if (EFI_ERROR (Status)) {
+        return Status;
+    }
+    
+    // Use the first volume that is writable
+    Status = EFI_NOT_FOUND;
+    for (i = 0; i < HandleCount && EFI_ERROR (Status); i++) {
+        Status = OpenWritableFs(HandleBuffer[i], WritableFs);
     }
     
     // Free memory
-    if (HandleBuffer) {
-        gBS->FreePool(HandleBuffer);
-    }
+    gBS->FreePool(HandleBuffer);
     
     return Status;
 }
 
+STATIC
 EFI_STATUS
-EFIAPI
+CreateScreenshotFile (
+    IN  EFI_FILE_PROTOCOL *Fs,
+    OUT EFI_FILE_PROTOCOL **File
+    )
+{
+    CHAR16     FileName[FILE_NAME_LENGTH];
+    EFI_TIME   Time;
+    EFI_STATUS Status;
+    UINTN      i;
+    
+    // Set file name to current day and time
+    Status = gRT->GetTime(&Time, NULL);
+    if (!EFI_ERROR (Status)) {
+        UnicodeSPrint(FileName, sizeof(FileName), L"%02d%02d%02d%02d.png", Time.Day, Time.Hour, Time.Minute, Time.Second);
+    }
+    else {
+        UnicodeSPrint(FileName, sizeof(FileName), L"scrnshot.png");
+    }
+    
+    // Take the first free numbered name if there is such a file already
+    for (i = 0; i < 10000; i++) {
+        Status = Fs->Open(Fs, File, FileName, EFI_FILE_MODE_READ, 0);
+        if (EFI_ERROR (Status)) {
+            Status = Fs->Open(Fs, File, FileName, EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
+            break;
+        }
+        (*File)->Close(*File);
+        Status = EFI_VOLUME_FULL;
+        UnicodeSPrint(FileName, sizeof(FileName), L"scrn%04d.png", i);
+    }
+    
+    if (EFI_ERROR (Status)) {
+        DEBUG((DEBUG_ERROR, "CreateScreenshotFile: Fs->Open of %s returned %r\n", FileName, Status));
+    }
+    return Status;
+}
+
+STATIC
+EFI_STATUS
+SaveImage (
+    IN EFI_FILE_PROTOCOL             *Fs,
+    IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Image, // Already in RGBA format
+    IN UINT32                        ScreenWidth,
+    IN UINT32                        ScreenHeight
+    )
+{
+    EFI_FILE_PROTOCOL *File = NULL;
+    UINT8      *PngFile = NULL;
+    size_t     PngFileSize = 0;   // Size in bytes
+    UINTN      WrittenSize;
+    unsigned   Error;
+    EFI_STATUS Status;
+    
+    // Encode raw RGB image to PNG format
+    Error = lodepng_encode32(&PngFile, &PngFileSize, (CONST UINT8*)Image, ScreenWidth, ScreenHeight);
+    if (Error) {
+        DEBUG((DEBUG_ERROR, "SaveImage: lodepng_encode32 returned %d\n", Error));
+        lodepng_free(PngFile);
+        return EFI_OUT_OF_RESOURCES;
+    }
+    
+    // Write PNG image into a new file
+    Status = CreateScreenshotFile(Fs, &File);
+    if (!EFI_ERROR (Status)) {
+        WrittenSize = PngFileSize;
+        Status = File->Write(File, &WrittenSize, PngFile);
+        if (!EFI_ERROR (Status) && WrittenSize != PngFileSize) {
+            Status = EFI_VOLUME_FULL;
+        }
+        if (!EFI_ERROR (Status)) {
+            Status = File->Close(File);
+        }
+        else {
+            // Don't leave a broken file behind
+            DEBUG((DEBUG_ERROR, "SaveImage: File->Write returned %r\n", Status));
+            File->Delete(File);
+        }
+    }
+    
+    lodepng_free(PngFile);
+    return Status;
+}
+
+STATIC
+VOID
 ShowStatus (
     IN UINT8 Red, 
     IN UINT8 Green, 
     IN UINT8 Blue
     )
 {
-    // Determines the size of status square
-    #define STATUS_SQUARE_SIDE 5
-
-    UINTN        HandleCount;
+    UINTN        HandleCount = 0;
     EFI_HANDLE   *HandleBuffer = NULL;
     EFI_GRAPHICS_OUTPUT_PROTOCOL  *GraphicsOutput = NULL;
-    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Square[STATUS_SQUARE_SIDE * STATUS_SQUARE_SIDE];
-    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Backup[STATUS_SQUARE_SIDE * STATUS_SQUARE_SIDE];
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL Square[STATUS_SQUARE_SIZE];
+    EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Backup = NULL;
     UINTN i;
     
     // Locate all instances of GOP
     EFI_STATUS Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &HandleCount, &HandleBuffer);
     if (EFI_ERROR (Status)) {
-        DEBUG((-1, "ShowStatus: Graphics output protocol not found\n"));
-        return EFI_UNSUPPORTED;
+        DEBUG((DEBUG_ERROR, "ShowStatus: Graphics output protocol not found\n"));
+        return;
+    }
+    
+    // Allocate memory for the image parts below the squares
+    Status = gBS->AllocatePool(EfiBootServicesData, HandleCount * sizeof(Square), (VOID **) &Backup);
+    if (EFI_ERROR (Status)) {
+        DEBUG((DEBUG_ERROR, "ShowStatus: gBS->AllocatePool returned %r\n", Status));
+        gBS->FreePool(HandleBuffer);
+        return;
     }
     
     // Set square color
-    for (i = 0 ; i < STATUS_SQUARE_SIDE * STATUS_SQUARE_SIDE; i++) {
+    for (i = 0 ; i < STATUS_SQUARE_SIZE; i++) {
         Square[i].Blue = Blue;
         Square[i].Green = Green;
         Square[i].Red = Red;
         Square[i].Reserved = 0x00;
     }
     
-    // For each GOP instance
-    for (i = 0; i < HandleCount; i ++) {
-        // Handle protocol
+    // Backup current image and draw the status square on each GOP instance
+    for (i = 0; i < HandleCount; i++) {
         Status = gBS->HandleProtocol(HandleBuffer[i], &gEfiGraphicsOutputProtocolGuid, (VOID **) &GraphicsOutput);
+        if (!EFI_ERROR (Status)) {
+            Status = GraphicsOutput->Blt(GraphicsOutput, &Backup[i * STATUS_SQUARE_SIZE], EfiBltVideoToBltBuffer, 0, 0, 0, 0, STATUS_SQUARE_SIDE, STATUS_SQUARE_SIDE, 0);
+        }
         if (EFI_ERROR (Status)) {
-            DEBUG((-1, "ShowStatus: gBS->HandleProtocol[%d] returned %r\n", i, Status));
+            DEBUG((DEBUG_ERROR, "ShowStatus: can't use graphics output %d: %r\n", i, Status));
+            HandleBuffer[i] = NULL;
             continue;
         }
-            
-        // Backup current image
-        GraphicsOutput->Blt(GraphicsOutput, Backup, EfiBltVideoToBltBuffer, 0, 0, 0, 0, STATUS_SQUARE_SIDE, STATUS_SQUARE_SIDE, 0);
-        
-        // Draw the status square
         GraphicsOutput->Blt(GraphicsOutput, Square, EfiBltBufferToVideo, 0, 0, 0, 0, STATUS_SQUARE_SIDE, STATUS_SQUARE_SIDE, 0);
-        
-        // Wait 500ms
-        gBS->Stall(500*1000);
-        
-        // Restore the backup
-        GraphicsOutput->Blt(GraphicsOutput, Backup, EfiBltBufferToVideo, 0, 0, 0, 0, STATUS_SQUARE_SIDE, STATUS_SQUARE_SIDE, 0);
     }
     
-    return EFI_SUCCESS;
+    // Wait 500ms
+    gBS->Stall(500*1000);
+    
+    // Restore the backups, the last one first, because several GOP instances can show the same screen
+    for (i = HandleCount; i > 0; i--) {
+        if (HandleBuffer[i - 1] == NULL) {
+            continue;
+        }
+        Status = gBS->HandleProtocol(HandleBuffer[i - 1], &gEfiGraphicsOutputProtocolGuid, (VOID **) &GraphicsOutput);
+        if (!EFI_ERROR (Status)) {
+            GraphicsOutput->Blt(GraphicsOutput, &Backup[(i - 1) * STATUS_SQUARE_SIZE], EfiBltBufferToVideo, 0, 0, 0, 0, STATUS_SQUARE_SIDE, STATUS_SQUARE_SIDE, 0);
+        }
+    }
+    
+    // Free memory
+    gBS->FreePool(Backup);
+    gBS->FreePool(HandleBuffer);
 }
-
 
 STATIC
 VOID
-EFIAPI
-ScreenshotEventHandler (
-    IN EFI_EVENT Event,
-    IN VOID      *Context
+TakeScreenshots (
+    VOID
     )
 {
     EFI_FILE_PROTOCOL *Fs = NULL;
-    EFI_FILE_PROTOCOL *File = NULL;
     EFI_GRAPHICS_OUTPUT_PROTOCOL  *GraphicsOutput = NULL;
     EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Image = NULL;
     UINTN      ImageSize;         // Size in pixels
-    UINT8      *PngFile = NULL;
-    UINTN      PngFileSize;       // Size in bytes
     EFI_STATUS Status;
-    UINTN      HandleCount;
+    UINTN      HandleCount = 0;
     EFI_HANDLE *HandleBuffer = NULL;
+    UINT32     *Checksums = NULL; // Of the images saved so far
+    UINTN      SavedCount = 0;
+    BOOLEAN    Failed = FALSE;
+    UINT32     Checksum;
     UINT32     ScreenWidth;
     UINT32     ScreenHeight;
-    CHAR16     FileName[8+1+3+1]; // 0-terminated 8.3 file name
-    EFI_TIME   Time;
     UINTN      i, j;
 
     // Find writable FS
     Status = FindWritableFs(&Fs);
     if (EFI_ERROR (Status)) {
-        DEBUG((-1, "TakeScreenshot: Can't find writable FS\n"));
+        DEBUG((DEBUG_ERROR, "TakeScreenshots: Can't find writable FS\n"));
         ShowStatus(0xFF, 0xFF, 0x00); //Yellow
         return;
     }
@@ -194,8 +306,16 @@ ScreenshotEventHandler (
     // Locate all instances of GOP
     Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &HandleCount, &HandleBuffer);
     if (EFI_ERROR (Status)) {
-        DEBUG((-1, "ShowStatus: Graphics output protocol not found\n"));
+        DEBUG((DEBUG_ERROR, "TakeScreenshots: Graphics output protocol not found\n"));
+        Fs->Close(Fs);
         return;
+    }
+    
+    Status = gBS->AllocatePool(EfiBootServicesData, HandleCount * sizeof(UINT32), (VOID **) &Checksums);
+    if (EFI_ERROR (Status)) {
+        DEBUG((DEBUG_ERROR, "TakeScreenshots: gBS->AllocatePool returned %r\n", Status));
+        HandleCount = 0;
+        Failed = TRUE;
     }
     
     // For each GOP instance
@@ -204,37 +324,26 @@ ScreenshotEventHandler (
             // Handle protocol
             Status = gBS->HandleProtocol(HandleBuffer[i], &gEfiGraphicsOutputProtocolGuid, (VOID **) &GraphicsOutput);
             if (EFI_ERROR (Status)) {
-                DEBUG((-1, "ShowStatus: gBS->HandleProtocol[%d] returned %r\n", i, Status));
+                DEBUG((DEBUG_ERROR, "TakeScreenshots: gBS->HandleProtocol[%d] returned %r\n", i, Status));
                 break;
             }
         
             // Set screen width, height and image size in pixels
             ScreenWidth  = GraphicsOutput->Mode->Info->HorizontalResolution;
             ScreenHeight = GraphicsOutput->Mode->Info->VerticalResolution;
-            ImageSize = ScreenWidth * ScreenHeight;
-            
-            // Get current time
-            Status = gRT->GetTime(&Time, NULL);
-            if (!EFI_ERROR(Status)) {
-                // Set file name to current day and time
-                UnicodeSPrint(FileName, 26, L"%02d%02d%02d%02d.png", Time.Day, Time.Hour, Time.Minute, Time.Second);
-            }
-            else {
-                // Set file name to scrnshot.png
-                UnicodeSPrint(FileName, 26, L"scrnshot.png");
-            }
+            ImageSize = (UINTN)ScreenWidth * ScreenHeight;
             
             // Allocate memory for screenshot
-            Status = gBS->AllocatePool(EfiBootServicesData, ImageSize * sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL), (VOID **)&Image);
-            if (EFI_ERROR(Status)) {
-                DEBUG((-1, "TakeScreenshot: gBS->AllocatePool returned %r\n", Status));
+            Status = gBS->AllocatePool(EfiBootServicesData, ImageSize * sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL), (VOID **) &Image);
+            if (EFI_ERROR (Status)) {
+                DEBUG((DEBUG_ERROR, "TakeScreenshots: gBS->AllocatePool returned %r\n", Status));
                 break;
             }
         
             // Take screenshot
             Status = GraphicsOutput->Blt(GraphicsOutput, Image, EfiBltVideoToBltBuffer, 0, 0, 0, 0, ScreenWidth, ScreenHeight, 0);
-            if (EFI_ERROR(Status)) {
-                DEBUG((-1, "TakeScreenshot: GraphicsOutput->Blt returned %r\n", Status));
+            if (EFI_ERROR (Status)) {
+                DEBUG((DEBUG_ERROR, "TakeScreenshots: GraphicsOutput->Blt returned %r\n", Status));
                 break;
             }
             
@@ -244,15 +353,7 @@ ScreenshotEventHandler (
                     break;
             }
             if (j == ImageSize) {
-                DEBUG((-1, "TakeScreenshot: GraphicsOutput->Blt returned pitch black image, skipped\n"));
-                ShowStatus(0x00, 0x00, 0xFF); //Blue
-                break;
-            }
-            
-            // Open or create output file
-            Status = Fs->Open(Fs, &File, FileName, EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
-            if (EFI_ERROR (Status)) {
-                DEBUG((-1, "TakeScreenshot: Fs->Open of %s returned %r\n", FileName, Status));
+                DEBUG((DEBUG_INFO, "TakeScreenshots: GraphicsOutput->Blt returned pitch black image, skipped\n"));
                 break;
             }
             
@@ -263,38 +364,67 @@ ScreenshotEventHandler (
                 Image[j].Red = Temp;
                 Image[j].Reserved = 0xFF;
             }
-        
-            // Encode raw RGB image to PNG format
-            j = lodepng_encode32(&PngFile, &PngFileSize, (CONST UINT8*)Image, ScreenWidth, ScreenHeight);
-            if (j) {
-                DEBUG((-1, "TakeScreenshot: lodepng_encode32 returned %d\n", j));
+            
+            // Several GOP instances can show the same screen, save its image only once
+            Status = gBS->CalculateCrc32(Image, ImageSize * sizeof(EFI_GRAPHICS_OUTPUT_BLT_PIXEL), &Checksum);
+            if (EFI_ERROR (Status)) {
+                DEBUG((DEBUG_ERROR, "TakeScreenshots: gBS->CalculateCrc32 returned %r\n", Status));
                 break;
             }
-                
-            // Write PNG image into the file and close it
-            Status = File->Write(File, &PngFileSize, PngFile);
-            File->Close(File);
-            if (EFI_ERROR(Status)) {
-                DEBUG((-1, "TakeScreenshot: File->Write returned %r\n", Status));
+            for (j = 0; j < SavedCount; j++) {
+                if (Checksums[j] == Checksum)
+                    break;
+            }
+            if (j < SavedCount) {
+                DEBUG((DEBUG_INFO, "TakeScreenshots: image of GOP[%d] is already saved, skipped\n", i));
                 break;
             }
             
-            // Show success
-            ShowStatus(0x00, 0xFF, 0x00); //Green
+            Status = SaveImage(Fs, Image, ScreenWidth, ScreenHeight);
+            if (!EFI_ERROR (Status)) {
+                Checksums[SavedCount++] = Checksum;
+            }
         } while(0);
         
+        if (EFI_ERROR (Status)) {
+            Failed = TRUE;
+        }
+        
         // Free memory
-        if (Image)
+        if (Image) {
             gBS->FreePool(Image);
-        if (PngFile)
-            lodepng_free(PngFile);
-        Image = NULL;
-        PngFile = NULL;
+            Image = NULL;
+        }
     }
     
-    // Show error
-    if (EFI_ERROR(Status))
+    // Free memory
+    if (Checksums) {
+        gBS->FreePool(Checksums);
+    }
+    gBS->FreePool(HandleBuffer);
+    Fs->Close(Fs);
+    
+    // Show the result
+    if (Failed) {
         ShowStatus(0xFF, 0x00, 0x00); //Red
+    }
+    else if (SavedCount == 0) {
+        ShowStatus(0x00, 0x00, 0xFF); //Blue
+    }
+    else {
+        ShowStatus(0x00, 0xFF, 0x00); //Green
+    }
+}
+
+STATIC
+VOID
+EFIAPI
+ScreenshotEventHandler (
+    IN EFI_EVENT Event,
+    IN VOID      *Context
+    )
+{
+    TakeScreenshots();
 }
 
 // Firmware can call the key handlers at TPL_NOTIFY, where access to files is not allowed,
@@ -309,18 +439,16 @@ SimpleTextInExKeyHandler (
     return gBS->SignalEvent(mScreenshotEvent);
 }
 
+STATIC
 VOID
 EFIAPI
 AppleEventKeyHandler (
-  IN APPLE_EVENT_INFORMATION  *Information,
-  IN VOID                     *NotifyContext
-  )
+    IN APPLE_EVENT_INFORMATION  *Information,
+    IN VOID                     *NotifyContext
+    )
 {
-    // Mark the context argument as used
-    (VOID) NotifyContext;
-
     // Ignore invalid information if it happened to arrive
-    if (Information == NULL || (Information->EventType & APPLE_EVENT_TYPE_KEY_UP) == 0) {
+    if (Information == NULL || (Information->EventType & APPLE_EVENT_TYPE_KEY_UP) == 0 || Information->KeyData == NULL) {
         return;
     }
 
@@ -344,7 +472,7 @@ CrScreenshotDxeEntry (
     EFI_HANDLE                        *HandleBuffer = NULL;
     UINTN                             Index;
     EFI_KEY_DATA                      SimpleTextInExKeyStroke;
-    EFI_HANDLE                        SimpleTextInExHandle;
+    VOID                              *SimpleTextInExHandle;
     EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *SimpleTextInEx;
     APPLE_EVENT_HANDLE                AppleEventHandle;
     APPLE_EVENT_PROTOCOL              *AppleEvent;
@@ -359,7 +487,7 @@ CrScreenshotDxeEntry (
     // Create the event that key handlers signal
     Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ScreenshotEventHandler, NULL, &mScreenshotEvent);
     if (EFI_ERROR (Status)) {
-        DEBUG ((-1, "CrScreenshotDxeEntry: gBS->CreateEvent returned %r\n", Status));
+        DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->CreateEvent returned %r\n", Status));
         return Status;
     }
 
@@ -372,7 +500,7 @@ CrScreenshotDxeEntry (
 
             // Get protocol handle
             if (EFI_ERROR (Status)) {
-               DEBUG ((-1, "CrScreenshotDxeEntry: gBS->HandleProtocol[%d] SimpleTextInputEx returned %r\n", Index, Status));
+               DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->HandleProtocol[%d] SimpleTextInputEx returned %r\n", Index, Status));
                continue;
             }
 
@@ -386,17 +514,17 @@ CrScreenshotDxeEntry (
             if (!EFI_ERROR (Status)) {
                 Installed = TRUE;
             } else {
-                DEBUG ((-1, "CrScreenshotDxeEntry: SimpleTextInEx->RegisterKeyNotify[%d] returned %r\n", Index, Status));
+                DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: SimpleTextInEx->RegisterKeyNotify[%d] returned %r\n", Index, Status));
             }
         }
     } else {
-        DEBUG((-1, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer SimpleTextInputEx returned %r\n", Status));
+        DEBUG((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer SimpleTextInputEx returned %r\n", Status));
         HandleBuffer = NULL;
         Status = gBS->LocateHandleBuffer (ByProtocol, &mAppleEventProtocolGuid, NULL, &HandleCount, &HandleBuffer);
         if (EFI_ERROR (Status)) {
-            DEBUG ((-1, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer AppleEvent returned %r\n", Status));
-            gBS->CloseEvent (mScreenshotEvent);
-            return EFI_UNSUPPORTED;
+            DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer AppleEvent returned %r\n", Status));
+            HandleBuffer = NULL;
+            HandleCount = 0;
         }
 
         // Traverse AppleEvent handles similarly to SimpleTextInputEx
@@ -405,13 +533,13 @@ CrScreenshotDxeEntry (
 
             // Get protocol handle
             if (EFI_ERROR (Status)) {
-               DEBUG ((-1, "CrScreenshotDxeEntry: gBS->HandleProtocol[%d] AppleEvent returned %r\n", Index, Status));
+               DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->HandleProtocol[%d] AppleEvent returned %r\n", Index, Status));
                continue;
             }
 
             // Check protocol interface compatibility
             if (AppleEvent->Revision < APPLE_EVENT_PROTOCOL_REVISION) {
-                DEBUG ((-1, "CrScreenshotDxeEntry: AppleEvent[%d] has outdated revision %d, expected %d\n",
+                DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: AppleEvent[%d] has outdated revision %d, expected %d\n",
                     Index, AppleEvent->Revision, APPLE_EVENT_PROTOCOL_REVISION));
                 continue;
             }
@@ -426,7 +554,7 @@ CrScreenshotDxeEntry (
             if (!EFI_ERROR (Status)) {
                 Installed = TRUE;
             } else {
-                DEBUG((-1, "CrScreenshotDxeEntry: AppleEvent->RegisterHandler[%d] returned %r\n", Index, Status));
+                DEBUG((DEBUG_ERROR, "CrScreenshotDxeEntry: AppleEvent->RegisterHandler[%d] returned %r\n", Index, Status));
             }
         }
     }
@@ -436,10 +564,14 @@ CrScreenshotDxeEntry (
         gBS->FreePool(HandleBuffer);
     }
 
-    // Show success only when we found at least one working implementation
-    if (Installed) {
-        ShowStatus(0xFF, 0xFF, 0xFF); //White
+    // Don't stay in memory without at least one working implementation
+    if (!Installed) {
+        gBS->CloseEvent (mScreenshotEvent);
+        return EFI_UNSUPPORTED;
     }
+
+    // Show success
+    ShowStatus(0xFF, 0xFF, 0xFF); //White
 
     return EFI_SUCCESS;
 }
