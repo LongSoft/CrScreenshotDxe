@@ -17,6 +17,11 @@ To start the driver, you can either:
 ## Build
 It's a normal EDK2-compatible DXE driver, just add it to your package's DSC file to include in the build process.
 
+To build it on its own, clone it next to EDK2 and use the DSC file from the `ci` folder:
+```
+build -p CrScreenshotDxe/ci/CrScreenshotDxe.dsc -a X64 -t GCC -b RELEASE
+```
+
 ## Usage
 Load the driver, insert FAT32-formatted USB drive and press LCtrl + LAlt + F12 to take screenshots from all GOP-compatible graphic consoles available at the moment. 
 

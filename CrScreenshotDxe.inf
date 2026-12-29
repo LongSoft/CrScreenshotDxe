@@ -8,12 +8,12 @@
 
 [Sources.common]
   CrScreenshotDxe.c
+  AppleEventMin.h
   lodepng.h
   lodepng.c
 
 [Packages]
   MdePkg/MdePkg.dec
-  MdeModulePkg/MdeModulePkg.dec
 
 [LibraryClasses]
   UefiBootServicesTableLib
