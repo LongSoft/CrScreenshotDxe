@@ -27,9 +27,23 @@
   gEfiSimpleTextInputExProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
 
+# The architectural protocols are here because EDK2 adds them only to the DepEx of modules of UEFI_DRIVER type,
+# and firmware that connects its graphics early could start this driver before all services are complete
 [Depex]
   gEfiGraphicsOutputProtocolGuid AND
-  gEfiSimpleTextInputExProtocolGuid
+  gEfiSimpleTextInputExProtocolGuid AND
+  gEfiBdsArchProtocolGuid AND
+  gEfiCpuArchProtocolGuid AND
+  gEfiMetronomeArchProtocolGuid AND
+  gEfiMonotonicCounterArchProtocolGuid AND
+  gEfiRealTimeClockArchProtocolGuid AND
+  gEfiResetArchProtocolGuid AND
+  gEfiRuntimeArchProtocolGuid AND
+  gEfiSecurityArchProtocolGuid AND
+  gEfiTimerArchProtocolGuid AND
+  gEfiVariableWriteArchProtocolGuid AND
+  gEfiVariableArchProtocolGuid AND
+  gEfiWatchdogTimerArchProtocolGuid
 
 [BuildOptions]
   MSFT:*_*_*_CC_FLAGS            = /wd4244 /wd4267 /wd4334 /wd4245 /GL-
