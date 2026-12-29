@@ -1,0 +1,147 @@
+name: CI/CD
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+# The token only reads the repository, except in the job that uploads the packages to a release
+permissions:
+  contents: read
+
+env:
+  EDK2_TAG: edk2-stable202611
+  # The only submodules of EDK2 that this driver and the build tools need
+  EDK2_SUBMODULES: BaseTools/Source/C/BrotliCompress/brotli MdePkg/Library/MipiSysTLib/mipisyst
+
+jobs:
+  build_gcc:
+    name: Build with GCC
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: CrScreenshotDxe
+    - uses: actions/checkout@v6
+      with:
+        repository: tianocore/edk2
+        ref: ${{ env.EDK2_TAG }}
+        path: edk2
+    - name: Get submodules of EDK2
+      run: git -C edk2 submodule update --init --depth 1 $EDK2_SUBMODULES
+    - name: Install tools
+      run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm uuid-dev gcc-x86-64-linux-gnu gcc-aarch64-linux-gnu
+    - name: Build tools of EDK2
+      run: make -C edk2/BaseTools -j$(nproc)
+    - name: Build and pack everything
+      shell: bash
+      run: |
+          export WORKSPACE=$PWD PACKAGES_PATH=$PWD/edk2 EDK_TOOLS_PATH=$PWD/edk2/BaseTools
+          export GCC_BIN=x86_64-linux-gnu- GCC_AARCH64_PREFIX=aarch64-linux-gnu-
+          mkdir -p Conf
+          source edk2/edksetup.sh
+          build -p CrScreenshotDxe/ci/CrScreenshotDxe.dsc -a X64 -a IA32 -a AARCH64 -t GCC -b RELEASE
+          for ARCH in X64 IA32 AARCH64; do python3 CrScreenshotDxe/ci/package.py $ARCH dist; done
+    - name: Upload to artifacts
+      uses: actions/upload-artifact@v6
+      with:
+        name: Packages
+        path: dist/*.zip
+        if-no-files-found: error
+
+  build_msvc:
+    name: Build with Visual Studio
+    runs-on: windows-2022
+
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        path: CrScreenshotDxe
+    - uses: actions/checkout@v6
+      with:
+        repository: tianocore/edk2
+        ref: ${{ env.EDK2_TAG }}
+        path: edk2
+    - name: Get submodules of EDK2
+      shell: bash
+      run: git -C edk2 submodule update --init --depth 1 $EDK2_SUBMODULES
+    - name: Install NASM
+      run: choco install nasm --no-progress -y
+    - name: Build everything
+      shell: cmd
+      run: |
+          set WORKSPACE=%CD%
+          set PACKAGES_PATH=%CD%\edk2
+          set EDK_TOOLS_PATH=%CD%\edk2\BaseTools
+          set NASM_PREFIX=C:\Program Files\NASM\
+          set PYTHON_COMMAND=python
+          mkdir Conf
+          call edk2\edksetup.bat Rebuild VS2022
+          if errorlevel 1 exit /b 1
+          call build -p CrScreenshotDxe\ci\CrScreenshotDxe.dsc -a X64 -a IA32 -t VS2022 -b RELEASE
+          if errorlevel 1 exit /b 1
+    - name: Upload to artifacts
+      uses: actions/upload-artifact@v6
+      with:
+        name: Visual Studio build
+        path: Build/CrScreenshotDxe/RELEASE_VS2022/*/CrScreenshotDxe.efi
+        if-no-files-found: error
+
+  test:
+    name: Test in QEMU
+    needs: [build_gcc, build_msvc]
+    runs-on: ubuntu-24.04
+
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/download-artifact@v7
+    - name: Install QEMU with UEFI firmware
+      run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 mtools python3-pil
+    - name: Test on X64
+      run: |
+          unzip -q Packages/CrScreenshotDxe_*_x64.zip -d x64
+          python3 ci/test.py X64 x64/CrScreenshotDxe.efi --out test-results/gcc
+    - name: Test on X64, built with Visual Studio
+      if: always()
+      run: python3 ci/test.py X64 "Visual Studio build/X64/CrScreenshotDxe.efi" --out test-results/msvc
+    - name: Test on AARCH64
+      if: always()
+      run: |
+          unzip -q Packages/CrScreenshotDxe_*_aarch64.zip -d aarch64
+          python3 ci/test.py AARCH64 aarch64/CrScreenshotDxe.efi --out test-results/gcc
+    - name: Upload the results of failed tests
+      if: failure()
+      uses: actions/upload-artifact@v6
+      with:
+        name: Test results
+        path: |
+          test-results
+          !test-results/**/*.img
+          !test-results/**/*.fd
+
+  release:
+    name: Upload to releases
+    if: github.event_name == 'release'
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/download-artifact@v7
+      with:
+        name: Packages
+        path: dist
+    - uses: svenstaro/upload-release-action@v2
+      with:
+        repo_token: ${{ secrets.GITHUB_TOKEN }}
+        file: dist/*.zip
+        tag: ${{ github.ref }}
+        file_glob: true

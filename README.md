@@ -17,7 +17,7 @@ To start the driver, you can either:
 ## Build
 It's a normal EDK2-compatible DXE driver, just add it to your package's DSC file to include in the build process.
 
-To build it on its own, clone it next to EDK2 and use the DSC file from the `ci` folder:
+To build it on its own, clone it next to EDK2 and use the DSC file from the `ci` folder. The [CI workflow](.github/workflows/main.yml) has all steps for GCC and Visual Studio. It builds the driver for X64, IA32 and AARCH64, and tests it on X64 and AARCH64:
 ```
 build -p CrScreenshotDxe/ci/CrScreenshotDxe.dsc -a X64 -t GCC -b RELEASE
 ```
