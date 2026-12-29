@@ -22,6 +22,8 @@ To build it on its own, clone it next to EDK2 and use the DSC file from the `ci`
 build -p CrScreenshotDxe/ci/CrScreenshotDxe.dsc -a X64 -t GCC -b RELEASE
 ```
 
+`ci/test.py` tests the driver in QEMU, its docstring tells how to use it.
+
 ## Usage
 Load the driver, insert FAT32-formatted USB drive and press LCtrl + LAlt + F12 to take screenshots from all GOP-compatible graphic consoles available at the moment. 
 
