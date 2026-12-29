@@ -23,6 +23,7 @@
   PrintLib
 
 [Protocols]
+  gEfiBlockIoProtocolGuid
   gEfiGraphicsOutputProtocolGuid
   gEfiSimpleTextInputExProtocolGuid
   gEfiSimpleFileSystemProtocolGuid

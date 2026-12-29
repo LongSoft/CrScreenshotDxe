@@ -28,6 +28,7 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <Library/UefiDriverEntryPoint.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeServicesTableLib.h>
+#include <Protocol/BlockIo.h>
 #include <Protocol/GraphicsOutput.h>
 #include <Protocol/SimpleTextInEx.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -50,6 +51,17 @@ mAppleEventProtocolGuid = APPLE_EVENT_PROTOCOL_GUID;
 STATIC
 EFI_EVENT
 mScreenshotEvent = NULL;
+
+STATIC
+BOOLEAN
+IsRemovable (
+    IN EFI_HANDLE Handle
+    )
+{
+    EFI_BLOCK_IO_PROTOCOL *BlockIo = NULL;
+    EFI_STATUS Status = gBS->HandleProtocol(Handle, &gEfiBlockIoProtocolGuid, (VOID **) &BlockIo);
+    return !EFI_ERROR (Status) && BlockIo->Media->RemovableMedia;
+}
 
 STATIC
 EFI_STATUS
@@ -98,6 +110,7 @@ FindWritableFs (
 {
     EFI_HANDLE *HandleBuffer = NULL;
     UINTN      HandleCount = 0;
+    UINTN      Pass;
     UINTN      i;
     
     // Locate all the simple file system devices in the system
@@ -106,10 +119,14 @@ FindWritableFs (
         return Status;
     }
     
-    // Use the first volume that is writable
+    // Try removable volumes first, so that a USB drive is used and not the system partition of a disk
     Status = EFI_NOT_FOUND;
-    for (i = 0; i < HandleCount && EFI_ERROR (Status); i++) {
-        Status = OpenWritableFs(HandleBuffer[i], WritableFs);
+    for (Pass = 0; Pass < 2 && EFI_ERROR (Status); Pass++) {
+        for (i = 0; i < HandleCount && EFI_ERROR (Status); i++) {
+            if (IsRemovable(HandleBuffer[i]) == (Pass == 0)) {
+                Status = OpenWritableFs(HandleBuffer[i], WritableFs);
+            }
+        }
     }
     
     // Free memory
