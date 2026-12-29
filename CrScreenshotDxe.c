@@ -39,6 +39,11 @@ STATIC
 EFI_GUID
 mAppleEventProtocolGuid = APPLE_EVENT_PROTOCOL_GUID;
 
+// Signaled by the key handlers, its notification function takes the screenshots
+STATIC
+EFI_EVENT
+mScreenshotEvent = NULL;
+
 EFI_STATUS
 EFIAPI
 FindWritableFs (
@@ -154,10 +159,12 @@ ShowStatus (
 }
 
 
-EFI_STATUS
+STATIC
+VOID
 EFIAPI
-TakeScreenshot (
-    IN EFI_KEY_DATA *KeyData
+ScreenshotEventHandler (
+    IN EFI_EVENT Event,
+    IN VOID      *Context
     )
 {
     EFI_FILE_PROTOCOL *Fs = NULL;
@@ -176,27 +183,19 @@ TakeScreenshot (
     EFI_TIME   Time;
     UINTN      i, j;
 
-    // This is required to avoid assert (only noticeable on firmware compiled to
-    // assert) from gBS->RaiseTPL(TPL_CALLBACK) within the file system accesses
-    // below. Makes explicit what was happening anyway, which is that we're
-    // effectively lowering the TPL for a long running task, during a keyboard
-    // interrupt.
-    // REF: https://github.com/acidanthera/audk/blob/bcdcc4160d7460c46c08c9395aae81be44ef23a9/FatPkg/EnhancedFatDxe/Misc.c#L399
-    gBS->RestoreTPL (TPL_CALLBACK);
-  
     // Find writable FS
     Status = FindWritableFs(&Fs);
     if (EFI_ERROR (Status)) {
         DEBUG((-1, "TakeScreenshot: Can't find writable FS\n"));
         ShowStatus(0xFF, 0xFF, 0x00); //Yellow
-        return EFI_SUCCESS;
+        return;
     }
     
     // Locate all instances of GOP
     Status = gBS->LocateHandleBuffer(ByProtocol, &gEfiGraphicsOutputProtocolGuid, NULL, &HandleCount, &HandleBuffer);
     if (EFI_ERROR (Status)) {
         DEBUG((-1, "ShowStatus: Graphics output protocol not found\n"));
-        return EFI_SUCCESS;
+        return;
     }
     
     // For each GOP instance
@@ -296,8 +295,18 @@ TakeScreenshot (
     // Show error
     if (EFI_ERROR(Status))
         ShowStatus(0xFF, 0x00, 0x00); //Red
-    
-    return EFI_SUCCESS;
+}
+
+// Firmware can call the key handlers at TPL_NOTIFY, where access to files is not allowed,
+// so they only signal the event, which is then handled at TPL_CALLBACK
+STATIC
+EFI_STATUS
+EFIAPI
+SimpleTextInExKeyHandler (
+    IN EFI_KEY_DATA *KeyData
+    )
+{
+    return gBS->SignalEvent(mScreenshotEvent);
 }
 
 VOID
@@ -319,7 +328,7 @@ AppleEventKeyHandler (
     if (Information->KeyData->InputKey.ScanCode == SCAN_F12
         && Information->Modifiers == (APPLE_MODIFIER_LEFT_CONTROL|APPLE_MODIFIER_LEFT_OPTION)) {
         // Take a screenshot
-        TakeScreenshot (NULL);
+        gBS->SignalEvent(mScreenshotEvent);
     }
 }
 
@@ -347,6 +356,13 @@ CrScreenshotDxeEntry (
     SimpleTextInExKeyStroke.KeyState.KeyShiftState = EFI_SHIFT_STATE_VALID | EFI_LEFT_CONTROL_PRESSED | EFI_LEFT_ALT_PRESSED;
     SimpleTextInExKeyStroke.KeyState.KeyToggleState = 0;
 
+    // Create the event that key handlers signal
+    Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ScreenshotEventHandler, NULL, &mScreenshotEvent);
+    if (EFI_ERROR (Status)) {
+        DEBUG ((-1, "CrScreenshotDxeEntry: gBS->CreateEvent returned %r\n", Status));
+        return Status;
+    }
+
     // Locate compatible protocols, firstly try SimpleTextInEx, otherwise use AppleEvent
     Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInputExProtocolGuid, NULL, &HandleCount, &HandleBuffer);
     if (!EFI_ERROR (Status)) {
@@ -364,7 +380,7 @@ CrScreenshotDxeEntry (
             Status = SimpleTextInEx->RegisterKeyNotify (
                     SimpleTextInEx,
                     &SimpleTextInExKeyStroke,
-                    TakeScreenshot,
+                    SimpleTextInExKeyHandler,
                     &SimpleTextInExHandle
                     );
             if (!EFI_ERROR (Status)) {
@@ -379,6 +395,7 @@ CrScreenshotDxeEntry (
         Status = gBS->LocateHandleBuffer (ByProtocol, &mAppleEventProtocolGuid, NULL, &HandleCount, &HandleBuffer);
         if (EFI_ERROR (Status)) {
             DEBUG ((-1, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer AppleEvent returned %r\n", Status));
+            gBS->CloseEvent (mScreenshotEvent);
             return EFI_UNSUPPORTED;
         }
 
