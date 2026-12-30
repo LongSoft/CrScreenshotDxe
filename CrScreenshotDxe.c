@@ -40,8 +40,11 @@ EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define STATUS_SQUARE_SIDE 5
 #define STATUS_SQUARE_SIZE (STATUS_SQUARE_SIDE * STATUS_SQUARE_SIDE)
 
-// 0-terminated 8.3 file name
-#define FILE_NAME_LENGTH (8+1+3+1)
+// Several screens and several screenshots in one second are numbered
+#define MAX_FILE_NUMBER 9999
+
+// The longest name is 0-terminated "YYYYMMDD_hhmmss_NNNN.png"
+#define FILE_NAME_LENGTH (8+1+6+1+4+4+1)
 
 STATIC
 EFI_GUID
@@ -144,25 +147,25 @@ STATIC
 EFI_STATUS
 CreateScreenshotFile (
     IN  EFI_FILE_PROTOCOL *Fs,
+    IN  EFI_TIME          *Time, // NULL without a clock
     OUT EFI_FILE_PROTOCOL **File
     )
 {
+    CHAR16     BaseName[FILE_NAME_LENGTH];
     CHAR16     FileName[FILE_NAME_LENGTH];
-    EFI_TIME   Time;
-    EFI_STATUS Status;
+    EFI_STATUS Status = EFI_VOLUME_FULL;
     UINTN      i;
     
-    // Set file name to current day and time
-    Status = gRT->GetTime(&Time, NULL);
-    if (!EFI_ERROR (Status)) {
-        UnicodeSPrint(FileName, sizeof(FileName), L"%02d%02d%02d%02d.png", Time.Day, Time.Hour, Time.Minute, Time.Second);
+    if (Time != NULL) {
+        UnicodeSPrint(BaseName, sizeof(BaseName), L"%04d%02d%02d_%02d%02d%02d", Time->Year, Time->Month, Time->Day, Time->Hour, Time->Minute, Time->Second);
     }
     else {
-        UnicodeSPrint(FileName, sizeof(FileName), L"scrnshot.png");
+        UnicodeSPrint(BaseName, sizeof(BaseName), L"screenshot");
     }
     
-    // Take the first free numbered name if there is such a file already
-    for (i = 0; i < 10000; i++) {
+    // Take the first free name: without a number, then with 2, 3 and so on
+    UnicodeSPrint(FileName, sizeof(FileName), L"%s.png", BaseName);
+    for (i = 2; i <= MAX_FILE_NUMBER; i++) {
         Status = Fs->Open(Fs, File, FileName, EFI_FILE_MODE_READ, 0);
         if (EFI_ERROR (Status)) {
             Status = Fs->Open(Fs, File, FileName, EFI_FILE_MODE_CREATE | EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0);
@@ -170,7 +173,7 @@ CreateScreenshotFile (
         }
         (*File)->Close(*File);
         Status = EFI_VOLUME_FULL;
-        UnicodeSPrint(FileName, sizeof(FileName), L"scrn%04d.png", i);
+        UnicodeSPrint(FileName, sizeof(FileName), L"%s_%d.png", BaseName, i);
     }
     
     if (EFI_ERROR (Status)) {
@@ -183,6 +186,7 @@ STATIC
 EFI_STATUS
 SaveImage (
     IN EFI_FILE_PROTOCOL             *Fs,
+    IN EFI_TIME                      *Time,  // NULL without a clock
     IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL *Image, // Already in RGBA format
     IN UINT32                        ScreenWidth,
     IN UINT32                        ScreenHeight
@@ -204,7 +208,7 @@ SaveImage (
     }
     
     // Write PNG image into a new file
-    Status = CreateScreenshotFile(Fs, &File);
+    Status = CreateScreenshotFile(Fs, Time, &File);
     if (!EFI_ERROR (Status)) {
         WrittenSize = PngFileSize;
         Status = File->Write(File, &WrittenSize, PngFile);
@@ -312,6 +316,8 @@ TakeScreenshots (
     UINT32     *Checksums = NULL; // Of the images saved so far
     UINTN      SavedCount = 0;
     BOOLEAN    Failed = FALSE;
+    EFI_TIME   Time;
+    BOOLEAN    HasTime;
     UINT32     Checksum;
     UINT32     ScreenWidth;
     UINT32     ScreenHeight;
@@ -339,6 +345,9 @@ TakeScreenshots (
         HandleCount = 0;
         Failed = TRUE;
     }
+    
+    // All screenshots of one key press are named after the same time
+    HasTime = !EFI_ERROR (gRT->GetTime(&Time, NULL));
     
     // For each GOP instance
     for (i = 0; i < HandleCount; i++) {
@@ -402,7 +411,7 @@ TakeScreenshots (
                 break;
             }
             
-            Status = SaveImage(Fs, Image, ScreenWidth, ScreenHeight);
+            Status = SaveImage(Fs, HasTime ? &Time : NULL, Image, ScreenWidth, ScreenHeight);
             if (!EFI_ERROR (Status)) {
                 Checksums[SavedCount++] = Checksum;
             }

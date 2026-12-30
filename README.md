@@ -27,7 +27,7 @@ build -p CrScreenshotDxe/ci/CrScreenshotDxe.dsc -a X64 -t GCC -b RELEASE
 ## Usage
 Load the driver, insert FAT32-formatted USB drive and press LCtrl + LAlt + F12 to take screenshots from all GOP-compatible graphic consoles available at the moment. 
 
-The files are named after the current day and time (`DDHHMMSS.png`), or `scrnXXXX.png` if there is such a file already. Existing files are never overwritten.
+The files are named after the current date and time, for example `20261230_235959.png`. If several screens show different pictures, all files of one key press have the same time, and the second one ends with `_2`, the third one with `_3` and so on. Existing files are never overwritten.
 
 To indicate its status, the driver shows a small colored rectangle in top-left corner of the screen for half a second.
 
