@@ -14,6 +14,8 @@ To start the driver, you can either:
 - Let BDS dispatcher load it by copying it to ESP and creating a DriverXXXX variable, for example with `bcfg driver add 0 fs0:\CrScreenshotDxe.efi "CrScreenshotDxe"` in UEFI Shell (`bcfg driver rm 0` removes it)
 - Load it from UEFI Shell with load command
 
+The driver is not signed. With Secure Boot enabled the firmware doesn't load it from a file, unless you sign it with a key that the firmware trusts, so disable Secure Boot while you take screenshots.
+
 ## Build
 It's a normal EDK2-compatible DXE driver, just add it to your package's DSC file to include in the build process.
 
