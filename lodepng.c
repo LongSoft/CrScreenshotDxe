@@ -69,33 +69,64 @@ static size_t strlen(const char* s1) {
   return len;
 }
 
-// LODEPNG_MAX_ALLOC + sizeof(size_t) must fit into size_t.
+// In front of each allocation. All of them are in a list, so that they can be freed at once
+typedef struct Allocation {
+  struct Allocation* prev;
+  struct Allocation* next;
+  size_t size;
+} Allocation;
+
+// LODEPNG_MAX_ALLOC + sizeof(Allocation) must fit into size_t.
 #define LODEPNG_MAX_ALLOC ((size_t)64*1024*1024)
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201100L
   _Static_assert(sizeof(size_t) >= 4, "Unsupported size_t");
 #endif
 
+static Allocation* allocations = NULL;
+static BASE_LIBRARY_JUMP_BUFFER out_of_memory;
+static BOOLEAN out_of_memory_set = FALSE;
+
 void* lodepng_malloc(size_t size) {
-  if (size > LODEPNG_MAX_ALLOC) {
-    return NULL;
+  EFI_STATUS Status = EFI_OUT_OF_RESOURCES;
+  Allocation* a = NULL;
+
+  if (size <= LODEPNG_MAX_ALLOC) {
+    Status = gBS->AllocatePool(EfiBootServicesData, size + sizeof(Allocation), (VOID**)&a);
   }
 
-  void* ptr;
-  EFI_STATUS Status = gBS->AllocatePool(EfiBootServicesData, size + sizeof(size_t), &ptr);
   if (EFI_ERROR(Status)) {
-    DEBUG((EFI_D_ERROR, "lodepng alloc failure - %r\n", Status));
+    DEBUG((DEBUG_ERROR, "lodepng alloc failure - %r\n", Status));
+    if (out_of_memory_set) {
+      LongJump(&out_of_memory, 1);
+    }
     return NULL;
   }
 
-  memcpy(ptr, &size, sizeof(size_t));
-  return (uint8_t*)ptr + sizeof(size_t);
+  a->size = size;
+  a->prev = NULL;
+  a->next = allocations;
+  if (allocations) {
+    allocations->prev = a;
+  }
+  allocations = a;
+  return a + 1;
 }
 
 void lodepng_free(void* ptr) {
   if (ptr) {
-    EFI_STATUS Status = gBS->FreePool((uint8_t*)ptr - sizeof(size_t));
+    Allocation* a = (Allocation*)ptr - 1;
+    if (a->next) {
+      a->next->prev = a->prev;
+    }
+    if (a->prev) {
+      a->prev->next = a->next;
+    } else {
+      allocations = a->next;
+    }
+
+    EFI_STATUS Status = gBS->FreePool(a);
     if (EFI_ERROR(Status)) {
-      DEBUG((EFI_D_ERROR, "lodepng dealloc failure - %r\n", Status));
+      DEBUG((DEBUG_ERROR, "lodepng dealloc failure - %r\n", Status));
     }
   }
 }
@@ -112,13 +143,33 @@ void* lodepng_realloc(void* ptr, size_t new_size) {
 
   void* new_ptr = lodepng_malloc(new_size);
   if (new_ptr != NULL) {
-    size_t old_size;
-    memcpy(&old_size, (uint8_t *)ptr - sizeof(size_t), sizeof(size_t));
+    size_t old_size = ((Allocation*)ptr - 1)->size;
     memcpy(new_ptr, ptr, new_size > old_size ? old_size : new_size);
     lodepng_free(ptr);
   }
 
   return new_ptr;
+}
+
+// The library doesn't check all of its allocations. Without memory it can crash, or make a broken file without an error.
+// So the first allocation that fails ends the encoding here, and everything allocated by then is freed.
+unsigned lodepng_encode32_checked(unsigned char** out, size_t* outsize, const unsigned char* image, unsigned w, unsigned h) {
+  unsigned error;
+
+  if (SetJump(&out_of_memory) != 0) {
+    out_of_memory_set = FALSE;
+    while (allocations) {
+      lodepng_free(allocations + 1);
+    }
+    *out = NULL;
+    *outsize = 0;
+    return 83; // The library's own error for a failed allocation
+  }
+
+  out_of_memory_set = TRUE;
+  error = lodepng_encode32(out, outsize, image, w, h);
+  out_of_memory_set = FALSE;
+  return error;
 }
 
 #else

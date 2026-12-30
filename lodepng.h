@@ -31,6 +31,7 @@ freely, subject to the following restrictions:
 #ifdef LODEPNG_UEFI_MODE
 
 #include <Uefi.h>
+#include <Library/BaseLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/DebugLib.h>
 
@@ -53,6 +54,9 @@ typedef INT8   int8_t;
 void* lodepng_malloc(size_t size);
 void* lodepng_realloc(void* ptr, size_t new_size);
 void lodepng_free(void* ptr);
+
+// The same as lodepng_encode32, but safe if there is not enough memory
+unsigned lodepng_encode32_checked(unsigned char** out, size_t* outsize, const unsigned char* image, unsigned w, unsigned h);
 
 #else
 #include <string.h> /*for size_t*/

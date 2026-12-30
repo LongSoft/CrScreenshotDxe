@@ -16,6 +16,7 @@
   MdePkg/MdePkg.dec
 
 [LibraryClasses]
+  BaseLib
   UefiBootServicesTableLib
   UefiRuntimeServicesTableLib
   UefiDriverEntryPoint

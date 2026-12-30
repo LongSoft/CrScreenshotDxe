@@ -196,7 +196,7 @@ SaveImage (
     EFI_STATUS Status;
     
     // Encode raw RGB image to PNG format
-    Error = lodepng_encode32(&PngFile, &PngFileSize, (CONST UINT8*)Image, ScreenWidth, ScreenHeight);
+    Error = lodepng_encode32_checked(&PngFile, &PngFileSize, (CONST UINT8*)Image, ScreenWidth, ScreenHeight);
     if (Error) {
         DEBUG((DEBUG_ERROR, "SaveImage: lodepng_encode32 returned %d\n", Error));
         lodepng_free(PngFile);
