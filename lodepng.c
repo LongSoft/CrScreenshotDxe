@@ -77,7 +77,8 @@ typedef struct Allocation {
 } Allocation;
 
 // LODEPNG_MAX_ALLOC + sizeof(Allocation) must fit into size_t.
-#define LODEPNG_MAX_ALLOC ((size_t)64*1024*1024)
+// The image of an 8K screen has 100 MB, and the compressed data can need more than that while it grows.
+#define LODEPNG_MAX_ALLOC ((size_t)512*1024*1024)
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201100L
   _Static_assert(sizeof(size_t) >= 4, "Unsupported size_t");
 #endif
