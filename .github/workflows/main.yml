@@ -15,6 +15,9 @@ env:
   EDK2_TAG: edk2-stable202611
   # The only submodules of EDK2 that this driver and the build tools need
   EDK2_SUBMODULES: BaseTools/Source/C/BrotliCompress/brotli MdePkg/Library/MipiSysTLib/mipisyst
+  # Puts the driver into a firmware image for a test
+  UEFIBUILD_URL: https://github.com/LongSoft/UEFITool/releases/download/v0.42.0/UEFIBuild_0.42.0_x64_linux.zip
+  UEFIBUILD_SHA256: 4324b7dad4fbef2257bc43152d622d396fb41ddacb52e2432d8643aacc775754
 
 jobs:
   build_gcc:
@@ -103,7 +106,7 @@ jobs:
     - name: Install QEMU with UEFI firmware
       run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf qemu-efi-aarch64 mtools python3-pil
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm ovmf ovmf-ia32 efi-shell-ia32 qemu-efi-aarch64 mtools python3-pil
     - name: Test on X64
       run: |
           unzip -q Packages/CrScreenshotDxe_*_x64.zip -d x64
@@ -111,6 +114,24 @@ jobs:
     - name: Test on X64, built with Visual Studio
       if: always()
       run: python3 ci/test.py X64 "Visual Studio build/X64/CrScreenshotDxe.efi" --out test-results/msvc
+    - name: Test on IA32
+      if: always()
+      run: |
+          unzip -q Packages/CrScreenshotDxe_*_ia32.zip -d ia32
+          python3 ci/test.py IA32 ia32/CrScreenshotDxe.efi --out test-results/gcc
+    - name: Test as a part of the firmware
+      if: always()
+      run: |
+          curl -sSfL -o uefibuild.zip $UEFIBUILD_URL
+          echo "$UEFIBUILD_SHA256  uefibuild.zip" | sha256sum -c
+          unzip -q uefibuild.zip -d tools
+          unzip -q Packages/CrScreenshotDxe_*_x64.zip -d volume
+          # In front of the console splitter. The second image has no DepEx section, so the driver starts before any keyboard is there
+          tools/uefibuild /usr/share/OVMF/OVMF_CODE_4M.fd insert before 408EDCEC-CF6D-477C-A5A8-B4844E3DE281 volume/CrScreenshotDxe.ffs -o volume/firmware.fd
+          tools/uefibuild volume/firmware.fd remove CAB058DF-E938-4F85-8978-1F7E6AABDB96 13 -o volume/early.fd
+          for NAME in firmware early; do
+            python3 ci/test.py X64 volume/CrScreenshotDxe.efi --built-in --firmware volume/$NAME.fd --case one_screenshot --case setup_menu --out test-results/$NAME
+          done
     - name: Test on AARCH64
       if: always()
       run: |
