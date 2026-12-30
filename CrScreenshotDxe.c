@@ -52,6 +52,11 @@ STATIC
 EFI_EVENT
 mScreenshotEvent = NULL;
 
+// Set as soon as the keys are registered with a SimpleTextInputEx instance
+STATIC
+BOOLEAN
+mSimpleTextInExUsed = FALSE;
+
 STATIC
 BOOLEAN
 IsRemovable (
@@ -464,6 +469,11 @@ AppleEventKeyHandler (
     IN VOID                     *NotifyContext
     )
 {
+    // Don't take the same screenshot twice if both protocols get the keys
+    if (mSimpleTextInExUsed) {
+        return;
+    }
+
     // Ignore invalid information if it happened to arrive
     if (Information == NULL || (Information->EventType & APPLE_EVENT_TYPE_KEY_UP) == 0 || Information->KeyData == NULL) {
         return;
@@ -477,6 +487,122 @@ AppleEventKeyHandler (
     }
 }
 
+STATIC
+EFI_STATUS
+RegisterSimpleTextInEx (
+    IN EFI_HANDLE Handle
+    )
+{
+    EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *SimpleTextInEx = NULL;
+    EFI_KEY_DATA                      KeyStroke;
+    VOID                              *KeyHandle;
+    EFI_STATUS                        Status;
+
+    Status = gBS->HandleProtocol (Handle, &gEfiSimpleTextInputExProtocolGuid, (VOID **) &SimpleTextInEx);
+    if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "RegisterSimpleTextInEx: gBS->HandleProtocol returned %r\n", Status));
+        return Status;
+    }
+
+    // Set keystroke to be LCtrl+LAlt+F12
+    KeyStroke.Key.ScanCode = SCAN_F12;
+    KeyStroke.Key.UnicodeChar = 0;
+    KeyStroke.KeyState.KeyShiftState = EFI_SHIFT_STATE_VALID | EFI_LEFT_CONTROL_PRESSED | EFI_LEFT_ALT_PRESSED;
+    KeyStroke.KeyState.KeyToggleState = 0;
+
+    // Register key notification function
+    Status = SimpleTextInEx->RegisterKeyNotify (SimpleTextInEx, &KeyStroke, SimpleTextInExKeyHandler, &KeyHandle);
+    if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "RegisterSimpleTextInEx: SimpleTextInEx->RegisterKeyNotify returned %r\n", Status));
+        return Status;
+    }
+
+    mSimpleTextInExUsed = TRUE;
+    return EFI_SUCCESS;
+}
+
+STATIC
+EFI_STATUS
+RegisterAppleEvent (
+    IN EFI_HANDLE Handle
+    )
+{
+    APPLE_EVENT_PROTOCOL *AppleEvent = NULL;
+    APPLE_EVENT_HANDLE   AppleEventHandle;
+    EFI_STATUS           Status;
+
+    Status = gBS->HandleProtocol (Handle, &mAppleEventProtocolGuid, (VOID **) &AppleEvent);
+    if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "RegisterAppleEvent: gBS->HandleProtocol returned %r\n", Status));
+        return Status;
+    }
+
+    // Check protocol interface compatibility
+    if (AppleEvent->Revision < APPLE_EVENT_PROTOCOL_REVISION) {
+        DEBUG ((DEBUG_ERROR, "RegisterAppleEvent: outdated revision %d, expected %d\n", AppleEvent->Revision, APPLE_EVENT_PROTOCOL_REVISION));
+        return EFI_UNSUPPORTED;
+    }
+
+    // Register key handler, which will later determine LCtrl+LAlt+F12 combination
+    Status = AppleEvent->RegisterHandler (APPLE_EVENT_TYPE_KEY_UP, AppleEventKeyHandler, &AppleEventHandle, NULL);
+    if (EFI_ERROR (Status)) {
+        DEBUG ((DEBUG_ERROR, "RegisterAppleEvent: AppleEvent->RegisterHandler returned %r\n", Status));
+    }
+    return Status;
+}
+
+typedef
+EFI_STATUS
+(*REGISTER_KEYS) (
+    IN EFI_HANDLE Handle
+    );
+
+typedef struct {
+    EFI_GUID      *Protocol;
+    REGISTER_KEYS RegisterKeys;
+    EFI_EVENT     Event;        // Signaled for each new instance of the protocol
+    VOID          *Registration;
+} KEYBOARD_PROTOCOL;
+
+STATIC
+KEYBOARD_PROTOCOL
+mKeyboardProtocols[] = {
+    { &gEfiSimpleTextInputExProtocolGuid, RegisterSimpleTextInEx, NULL, NULL },
+    { &mAppleEventProtocolGuid,           RegisterAppleEvent,     NULL, NULL }
+};
+
+#define KEYBOARD_PROTOCOL_COUNT (sizeof(mKeyboardProtocols) / sizeof(mKeyboardProtocols[0]))
+
+// Registers the keys with all keyboards that are new since the last call
+STATIC
+VOID
+EFIAPI
+KeyboardEventHandler (
+    IN EFI_EVENT Event,
+    IN VOID      *Context
+    )
+{
+    STATIC BOOLEAN    ReadyShown = FALSE;
+    KEYBOARD_PROTOCOL *Keyboard = (KEYBOARD_PROTOCOL *) Context;
+    BOOLEAN           Registered = FALSE;
+    EFI_HANDLE        Handle;
+    UINTN             HandleSize = sizeof(Handle);
+
+    // Each call returns one handle
+    while (!EFI_ERROR (gBS->LocateHandle (ByRegisterNotify, NULL, Keyboard->Registration, &HandleSize, &Handle))) {
+        if (!EFI_ERROR (Keyboard->RegisterKeys (Handle))) {
+            Registered = TRUE;
+        }
+        HandleSize = sizeof(Handle);
+    }
+
+    // Show that the driver is ready as soon as it has the first keyboard
+    if (Registered && !ReadyShown) {
+        ReadyShown = TRUE;
+        ShowStatus(0xFF, 0xFF, 0xFF); //White
+    }
+}
+
 EFI_STATUS
 EFIAPI
 CrScreenshotDxeEntry (
@@ -484,111 +610,38 @@ CrScreenshotDxeEntry (
     IN EFI_SYSTEM_TABLE   *SystemTable
     )
 {
-    EFI_STATUS                        Status;
-    UINTN                             HandleCount = 0;
-    EFI_HANDLE                        *HandleBuffer = NULL;
-    UINTN                             Index;
-    EFI_KEY_DATA                      SimpleTextInExKeyStroke;
-    VOID                              *SimpleTextInExHandle;
-    EFI_SIMPLE_TEXT_INPUT_EX_PROTOCOL *SimpleTextInEx;
-    APPLE_EVENT_HANDLE                AppleEventHandle;
-    APPLE_EVENT_PROTOCOL              *AppleEvent;
-    BOOLEAN                           Installed = FALSE;
-
-    // Set keystroke to be LCtrl+LAlt+F12
-    SimpleTextInExKeyStroke.Key.ScanCode = SCAN_F12;
-    SimpleTextInExKeyStroke.Key.UnicodeChar = 0;
-    SimpleTextInExKeyStroke.KeyState.KeyShiftState = EFI_SHIFT_STATE_VALID | EFI_LEFT_CONTROL_PRESSED | EFI_LEFT_ALT_PRESSED;
-    SimpleTextInExKeyStroke.KeyState.KeyToggleState = 0;
+    EFI_STATUS Status;
+    UINTN      i;
 
     // Create the event that key handlers signal
     Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, ScreenshotEventHandler, NULL, &mScreenshotEvent);
+
+    // Create the events for new keyboards, because they can be connected after the start of this driver
+    for (i = 0; i < KEYBOARD_PROTOCOL_COUNT && !EFI_ERROR (Status); i++) {
+        Status = gBS->CreateEvent (EVT_NOTIFY_SIGNAL, TPL_CALLBACK, KeyboardEventHandler, &mKeyboardProtocols[i], &mKeyboardProtocols[i].Event);
+        if (!EFI_ERROR (Status)) {
+            Status = gBS->RegisterProtocolNotify (mKeyboardProtocols[i].Protocol, mKeyboardProtocols[i].Event, &mKeyboardProtocols[i].Registration);
+        }
+    }
+
+    // Don't stay in memory if something went wrong
     if (EFI_ERROR (Status)) {
-        DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->CreateEvent returned %r\n", Status));
+        DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: can't create events, %r\n", Status));
+        for (i = 0; i < KEYBOARD_PROTOCOL_COUNT; i++) {
+            if (mKeyboardProtocols[i].Event != NULL) {
+                gBS->CloseEvent (mKeyboardProtocols[i].Event);
+            }
+        }
+        if (mScreenshotEvent != NULL) {
+            gBS->CloseEvent (mScreenshotEvent);
+        }
         return Status;
     }
 
-    // Locate compatible protocols, firstly try SimpleTextInEx, otherwise use AppleEvent
-    Status = gBS->LocateHandleBuffer (ByProtocol, &gEfiSimpleTextInputExProtocolGuid, NULL, &HandleCount, &HandleBuffer);
-    if (!EFI_ERROR (Status)) {
-        // For each instance
-        for (Index = 0; Index < HandleCount; Index++) {
-            Status = gBS->HandleProtocol (HandleBuffer[Index], &gEfiSimpleTextInputExProtocolGuid, (VOID **) &SimpleTextInEx);
-
-            // Get protocol handle
-            if (EFI_ERROR (Status)) {
-               DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->HandleProtocol[%d] SimpleTextInputEx returned %r\n", Index, Status));
-               continue;
-            }
-
-            // Register key notification function
-            Status = SimpleTextInEx->RegisterKeyNotify (
-                    SimpleTextInEx,
-                    &SimpleTextInExKeyStroke,
-                    SimpleTextInExKeyHandler,
-                    &SimpleTextInExHandle
-                    );
-            if (!EFI_ERROR (Status)) {
-                Installed = TRUE;
-            } else {
-                DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: SimpleTextInEx->RegisterKeyNotify[%d] returned %r\n", Index, Status));
-            }
-        }
-    } else {
-        DEBUG((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer SimpleTextInputEx returned %r\n", Status));
-        HandleBuffer = NULL;
-        Status = gBS->LocateHandleBuffer (ByProtocol, &mAppleEventProtocolGuid, NULL, &HandleCount, &HandleBuffer);
-        if (EFI_ERROR (Status)) {
-            DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->LocateHandleBuffer AppleEvent returned %r\n", Status));
-            HandleBuffer = NULL;
-            HandleCount = 0;
-        }
-
-        // Traverse AppleEvent handles similarly to SimpleTextInputEx
-        for (Index = 0; Index < HandleCount; Index++) {
-            Status = gBS->HandleProtocol (HandleBuffer[Index], &mAppleEventProtocolGuid, (VOID **) &AppleEvent);
-
-            // Get protocol handle
-            if (EFI_ERROR (Status)) {
-               DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: gBS->HandleProtocol[%d] AppleEvent returned %r\n", Index, Status));
-               continue;
-            }
-
-            // Check protocol interface compatibility
-            if (AppleEvent->Revision < APPLE_EVENT_PROTOCOL_REVISION) {
-                DEBUG ((DEBUG_ERROR, "CrScreenshotDxeEntry: AppleEvent[%d] has outdated revision %d, expected %d\n",
-                    Index, AppleEvent->Revision, APPLE_EVENT_PROTOCOL_REVISION));
-                continue;
-            }
-
-            // Register key handler, which will later determine LCtrl+LAlt+F12 combination
-            Status = AppleEvent->RegisterHandler (
-                    APPLE_EVENT_TYPE_KEY_UP,
-                    AppleEventKeyHandler,
-                    &AppleEventHandle,
-                    NULL
-                    );
-            if (!EFI_ERROR (Status)) {
-                Installed = TRUE;
-            } else {
-                DEBUG((DEBUG_ERROR, "CrScreenshotDxeEntry: AppleEvent->RegisterHandler[%d] returned %r\n", Index, Status));
-            }
-        }
+    // Register the keys with the keyboards that are there already
+    for (i = 0; i < KEYBOARD_PROTOCOL_COUNT; i++) {
+        KeyboardEventHandler (mKeyboardProtocols[i].Event, &mKeyboardProtocols[i]);
     }
-
-    // Free memory used for handle buffer
-    if (HandleBuffer) {
-        gBS->FreePool(HandleBuffer);
-    }
-
-    // Don't stay in memory without at least one working implementation
-    if (!Installed) {
-        gBS->CloseEvent (mScreenshotEvent);
-        return EFI_UNSUPPORTED;
-    }
-
-    // Show success
-    ShowStatus(0xFF, 0xFF, 0xFF); //White
 
     return EFI_SUCCESS;
 }

@@ -32,7 +32,7 @@ The files are named after the current day and time (`DDHHMMSS.png`), or `scrnXXX
 To indicate its status, the driver shows a small colored rectangle in top-left corner of the screen for half a second.
 
 Rectangle color codes:
-- White  - driver is loaded
+- White  - driver is loaded and has found a keyboard. If there is none yet, it waits for one
 - Yellow - no writable FS found, screenshot is not taken
 - Blue   - all GOPs are pitch black, screenshot is not taken
 - Red    - something went wrong, at least one screenshot is not saved
